@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/sample-docs/">
+    <File Path="sample-docs/AdditionalArchitecturePatters.pdf" />
+    <File Path="sample-docs/MoreArchitecturePatterns.pdf" />
+  </Folder>
+  <Folder Name="/Solution Items/">
+    <File Path=".gitignore" />
+  </Folder>
+  <Project Path="Architecture.Core/Architecture.Core.csproj" />
+  <Project Path="Architecture.Host/Architecture.Host.csproj" Id="ecd7dff0-7437-4701-8c9d-2e0ae49ded4a" />
+  <Project Path="Architecture.McpServer/Architecture.McpServer.csproj" />
+</Solution>

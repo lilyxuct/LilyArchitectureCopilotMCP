@@ -1,0 +1,26 @@
+# Build output
+[Bb]in/
+[Oo]bj/
+artifacts/
+TestResults/
+
+# Visual Studio
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Local configuration and secrets
+appsettings.Development.json
+secrets.json
+
+# Local databases and generated RAG index
+*.db
+*.db-shm
+*.db-wal
+**/rag/index.json
+
+# Logs and temporary files
+*.log
+*.tmp

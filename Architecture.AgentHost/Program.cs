@@ -7,6 +7,8 @@ using Architecture.Core.Rag;
 using ModelContextProtocol.Protocol;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
+using Azure.AI.OpenAI;
+using Azure.Identity;
 
 // Start the existing MCP server and make its tools available to the agent.
 await using var mcpClient = await McpClient.CreateAsync(
@@ -66,14 +68,35 @@ var semanticIndex = new PdfSemanticIndex(
 //    new Uri("http://localhost:11434"),
 //    "llama3.1");
 // Allow extra time for local model loading and harness responses.
+//using var chatHttp = new HttpClient
+//{
+//    BaseAddress = new Uri("http://localhost:11434"),
+//    Timeout = TimeSpan.FromMinutes(5)
+//};
+
+//using var ollamaClient = new OllamaApiClient(chatHttp, "llama3.1");
+
+//IChatClient chatClient = ollamaClient;
+
+var provider = builder.Configuration["Chat:Provider"] ?? "Ollama";
+
 using var chatHttp = new HttpClient
 {
     BaseAddress = new Uri("http://localhost:11434"),
     Timeout = TimeSpan.FromMinutes(5)
 };
 
-using var ollamaClient = new OllamaApiClient(chatHttp, "llama3.1");
-IChatClient chatClient = ollamaClient;
+using IChatClient chatClient = provider.ToLowerInvariant() switch
+{
+    "ollama" => new OllamaApiClient(chatHttp, "llama3.1"),
+
+    "foundry" => CreateFoundryClient(builder.Configuration),
+
+    _ => throw new InvalidOperationException(
+        $"Unknown chat provider '{provider}'. Use Ollama or Foundry.")
+};
+
+Console.WriteLine($"Chat provider: {provider}");
 
 AIAgent agent = chatClient.AsHarnessAgent(new HarnessAgentOptions
 {
@@ -177,4 +200,28 @@ while (true)
 
     var response = await agent.RunAsync(augmentedQuestion, session);
     Console.WriteLine($"\nAssistant: {response.Text}");
+}
+
+static IChatClient CreateFoundryClient(IConfiguration configuration)
+{
+    var endpoint = configuration["Chat:Foundry:Endpoint"];
+    var deployment = configuration["Chat:Foundry:Deployment"];
+
+    if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var endpointUri) ||
+        endpointUri.Scheme != Uri.UriSchemeHttps)
+    {
+        throw new InvalidOperationException(
+            "Configure Chat:Foundry:Endpoint as an HTTPS Azure OpenAI endpoint.");
+    }
+
+    if (string.IsNullOrWhiteSpace(deployment))
+    {
+        throw new InvalidOperationException(
+            "Configure Chat:Foundry:Deployment with the deployment name.");
+    }
+
+    //return new AzureOpenAIClient(endpointUri, new DefaultAzureCredential())
+    return new AzureOpenAIClient(endpointUri, new AzureCliCredential())
+    .GetChatClient(deployment)
+        .AsIChatClient();
 }

@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "Architecture.AgentHost": {
+      "commandName": "Project",
+      "environmentVariables": {
+        "dotnet_environment": "development"
+      }
+    }
+  }
+}

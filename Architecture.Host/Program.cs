@@ -1,9 +1,10 @@
 ﻿using Architecture.Core.AI;
 using Architecture.Core.Rag;
-using ModelContextProtocol.Client;
-using ModelContextProtocol.Protocol;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
+using ModelContextProtocol.Client;
+using ModelContextProtocol.Protocol;
+using System.Globalization;
 
 
 using var ragHttp = new HttpClient
@@ -31,9 +32,25 @@ if (string.IsNullOrWhiteSpace(connectionString))
         "Configure ConnectionStrings:RagDatabase or set " +
         "ARCHITECTURE_RAG_CONNECTION.");
 }
+
+var thresholdText = configBuilder.Configuration["PdfSearch:MinimumSimilarity"];
+
+if (!double.TryParse(
+        thresholdText,
+        NumberStyles.Float,
+        CultureInfo.InvariantCulture,
+        out var pdfMinimumSimilarity) ||
+    !double.IsFinite(pdfMinimumSimilarity) ||
+    pdfMinimumSimilarity < -1 ||
+    pdfMinimumSimilarity > 1)
+{
+    throw new InvalidOperationException(
+        "Configure PdfSearch:MinimumSimilarity as a number from -1 to 1.");
+}
+
 var semanticIndex = new PdfSemanticIndex(
     new OllamaEmbeddingClient(ragHttp),
-    new PostgresRagStore(connectionString));
+    new PostgresRagStore(connectionString), pdfMinimumSimilarity);
 
 if (args.Length > 0)
 {
@@ -55,6 +72,11 @@ if (args.Length > 0)
     else
     {
         var hits = await semanticIndex.SearchAsync(args[1]);
+
+        if (hits.Count == 0)
+        {
+            Console.WriteLine("No sufficiently relevant PDF passages found.");
+        }
 
         foreach (var hit in hits)
         {
@@ -137,7 +159,7 @@ while (true)
     // Search the PDF index.
     var documentHits = await semanticIndex.SearchAsync(question);
 
-    // Search the MCP database using the question as a keyword query.
+    // Search the MCP pattern database by semantic similarity.
     var keywordResult = await mcpClient.CallToolAsync(
         "search_architectures",
         new Dictionary<string, object?>
@@ -175,7 +197,7 @@ while (true)
             $"chunk {hit.Chunk.Number}, similarity {hit.Score:F3}\n" +
             hit.Chunk.Text));
 
-    Console.WriteLine("\n=== MCP keyword results ===");
+    Console.WriteLine("\n=== MCP semantic results ===");
     Console.WriteLine(keywordText);
 
     Console.WriteLine("\n=== PDF semantic results ===");
@@ -190,7 +212,7 @@ while (true)
     Question:
     {question}
 
-    MCP keyword search results:
+    MCP semantic search results:
     {keywordText}
 
     PDF semantic search results:

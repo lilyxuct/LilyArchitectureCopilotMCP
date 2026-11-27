@@ -1,10 +1,12 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using UglyToad.PdfPig;
+using System.Globalization;
 
 namespace Architecture.Core.Rag;
 
@@ -27,12 +29,24 @@ public sealed class PdfSemanticIndex
 
     private readonly PostgresRagStore _store;
 
+    private readonly double _minimumSimilarity;
+
+
     public PdfSemanticIndex(
-        OllamaEmbeddingClient embeddings,
-        PostgresRagStore store)
+    OllamaEmbeddingClient embeddings,
+    PostgresRagStore store,
+    double minimumSimilarity)
     {
+        if (!double.IsFinite(minimumSimilarity) ||
+            minimumSimilarity < -1 ||
+            minimumSimilarity > 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(minimumSimilarity));
+        }
+
         _embeddings = embeddings;
         _store = store;
+        _minimumSimilarity = minimumSimilarity;
     }
 
     public async Task<int> IndexAsync(
@@ -143,11 +157,15 @@ public sealed class PdfSemanticIndex
             isQuery: true,
             cancellationToken);
 
-        return await _store.SearchAsync(
-            _embeddings.Model,
-            queryVector,
-            topK,
-            cancellationToken);
+        var hits = await _store.SearchAsync(
+         _embeddings.Model,
+         queryVector,
+         topK,
+         cancellationToken);
+
+            return hits
+                .Where(hit => hit.Score >= _minimumSimilarity)
+                .ToList();
     }
 
 }

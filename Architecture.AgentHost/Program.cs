@@ -1,14 +1,15 @@
-﻿using Microsoft.Agents.AI;
-using Microsoft.Extensions.AI;
-using ModelContextProtocol.Client;
-using OllamaSharp;
-using Architecture.Core.AI;
+﻿using Architecture.Core.AI;
 using Architecture.Core.Rag;
-using ModelContextProtocol.Protocol;
-using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.Hosting;
 using Azure.AI.OpenAI;
 using Azure.Identity;
+using Microsoft.Agents.AI;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
+using ModelContextProtocol.Client;
+using ModelContextProtocol.Protocol;
+using OllamaSharp;
+using System.Globalization;
 
 // Start the existing MCP server and make its tools available to the agent.
 await using var mcpClient = await McpClient.CreateAsync(
@@ -59,9 +60,24 @@ using var ragHttp = new HttpClient
     Timeout = TimeSpan.FromMinutes(5)
 };
 
+var thresholdText = builder.Configuration["PdfSearch:MinimumSimilarity"];
+
+if (!double.TryParse(
+        thresholdText,
+        NumberStyles.Float,
+        CultureInfo.InvariantCulture,
+        out var pdfMinimumSimilarity) ||
+    !double.IsFinite(pdfMinimumSimilarity) ||
+    pdfMinimumSimilarity < -1 ||
+    pdfMinimumSimilarity > 1)
+{
+    throw new InvalidOperationException(
+        "Configure PdfSearch:MinimumSimilarity as a number from -1 to 1.");
+}
+
 var semanticIndex = new PdfSemanticIndex(
     new OllamaEmbeddingClient(ragHttp),
-    new PostgresRagStore(connectionString));
+    new PostgresRagStore(connectionString), pdfMinimumSimilarity);
 
 // Connect the harness to the same local chat model used by the existing host.
 //IChatClient chatClient = new OllamaApiClient(
@@ -164,7 +180,7 @@ while (true)
     if (keywordResult.IsError == true)
     {
         throw new InvalidOperationException(
-            $"MCP keyword search failed: {keywordText}");
+            $"MCP semantic search failed: {keywordText}");
     }
 
     var documentText = string.Join(
@@ -175,7 +191,7 @@ while (true)
             hit.Chunk.Text));
 
     // Show both retrieval results so their use can be inspected.
-    Console.WriteLine("\n=== MCP keyword results ===");
+    Console.WriteLine("\n=== MCP semantic results ===");
     Console.WriteLine(keywordText);
 
     Console.WriteLine("\n=== PDF semantic results ===");
@@ -191,7 +207,7 @@ while (true)
     Question:
     {question}
 
-    MCP keyword search results:
+    MCP semantic search results:
     {keywordText}
 
     PDF semantic search results:

@@ -14,7 +14,7 @@ partial class ArchitectureDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261124145548_SeedAdditionalPatterns";
+    public override string LastMigrationId => "20261126141557_AddPatternEmbeddings";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -33,6 +33,15 @@ partial class ArchitectureDbContextModelSnapshot : ModelSnapshot
 
                 b.Property<string>("Description")
                     .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("EmbeddingContentHash")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("EmbeddingJson")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("EmbeddingModel")
                     .HasColumnType("TEXT");
 
                 b.Property<string>("Name")

@@ -9,5 +9,6 @@
   <Project Path="Architecture.AgentHost/Architecture.AgentHost.csproj" />
   <Project Path="Architecture.Core/Architecture.Core.csproj" />
   <Project Path="Architecture.Host/Architecture.Host.csproj" Id="ecd7dff0-7437-4701-8c9d-2e0ae49ded4a" />
+  <Project Path="Architecture.McpServer.Tests/Architecture.McpServer.Tests.csproj" />
   <Project Path="Architecture.McpServer/Architecture.McpServer.csproj" />
 </Solution>

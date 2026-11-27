@@ -3,6 +3,8 @@ using ModelContextProtocol.Server;
 using System;
 using System.ComponentModel;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace Architecture.McpServer;
 
@@ -46,26 +48,38 @@ public static class ArchitectureTools
             "\n\nTradeoffs:\n- " +
             string.Join("\n- ", pattern.Tradeoffs);
     }
-
     [McpServerTool(Name = "search_architectures")]
-    [Description("Search architecture patterns by name or descriptive text.")]
-    public static string SearchArchitectures(
-    [Description("Text to search for, such as deployment or CQRS.")]
+    [Description(
+        "Find architecture patterns using semantic search and reranking. " +
+        "Results are candidates, not guaranteed relevant matches.")]
+    public static async Task<string> SearchArchitectures(
+        [Description("A question or description of the architecture problem.")]
     string query,
-    IPatternKnowledgeService knowledgeService)
+        SemanticPatternSearch search,
+        OllamaPatternReranker reranker,
+        PatternSearchOptions options,
+        CancellationToken cancellationToken)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(query);
+        var candidates = await search.SearchAsync(query, cancellationToken);
 
-        var matches = knowledgeService.Search(query);
+        var relevantCandidates = candidates
+            .Where(candidate =>
+                candidate.Similarity >= options.MinimumSimilarity)
+            .ToList();
 
-        if (matches.Count == 0)
+        if (relevantCandidates.Count == 0)
         {
-            return $"No architecture patterns matched '{query}'.";
+            return "No sufficiently relevant architecture patterns were found.";
         }
 
-        return string.Join(
-            "\n\n",
-            matches.Select(pattern =>
-                $"{pattern.Name}: {pattern.Description}"));
+        var matches = await reranker.RerankAsync(
+            query, relevantCandidates, cancellationToken);
+
+        return "Reranked semantic candidates (check relevance before using):\n\n" +
+            string.Join(
+                "\n\n",
+              matches.Select(pattern =>
+    FormattableString.Invariant(
+        $"{pattern.Name}: {pattern.Description} (embedding similarity: {pattern.Similarity:F3})")));
     }
 }

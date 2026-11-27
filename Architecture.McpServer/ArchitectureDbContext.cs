@@ -157,4 +157,7 @@ public class ArchitecturePattern
     public string Description { get; set; } = string.Empty;
     public string Benefits { get; set; } = string.Empty;
     public string Tradeoffs { get; set; } = string.Empty;
+    public string? EmbeddingJson { get; set; }
+    public string? EmbeddingModel { get; set; }
+    public string? EmbeddingContentHash { get; set; }
 }

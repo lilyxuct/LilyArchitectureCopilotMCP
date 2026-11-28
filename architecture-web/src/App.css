@@ -1,0 +1,33 @@
+main {
+  max-width: 760px;
+  margin: 2rem auto;
+  padding: 0 1rem;
+  font-family: Arial, sans-serif;
+}
+
+section {
+  margin-bottom: 2rem;
+}
+
+form {
+  display: grid;
+  gap: 0.75rem;
+}
+
+textarea {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+button {
+  width: fit-content;
+  padding: 0.5rem 1rem;
+}
+
+.error {
+  color: #b00020;
+}
+
+.preserve-lines {
+  white-space: pre-wrap;
+}

@@ -20,9 +20,10 @@ public sealed class PostgresRagStore
     }
 
     public async Task SaveDocumentAsync(
-        string model,
-        IReadOnlyList<DocumentChunk> chunks,
-        CancellationToken cancellationToken = default)
+     string model,
+     IReadOnlyList<DocumentChunk> chunks,
+     CancellationToken cancellationToken = default,
+     string? originalFileName = null)
     {
         if (chunks.Count == 0)
         {
@@ -91,16 +92,24 @@ public sealed class PostgresRagStore
 
         await using (var upsertDocument = new NpgsqlCommand(
             """
-            INSERT INTO rag_documents (source_name)
-            VALUES (@source)
+            INSERT INTO rag_documents (source_name, original_name)
+            VALUES (@source, @originalName)
             ON CONFLICT (source_name)
-            DO UPDATE SET indexed_at = now()
+            DO UPDATE SET
+                indexed_at = now(),
+                original_name = COALESCE(
+                    EXCLUDED.original_name, rag_documents.original_name)
             RETURNING id;
             """,
             connection,
             transaction))
         {
             upsertDocument.Parameters.AddWithValue("source", source);
+
+            upsertDocument.Parameters.AddWithValue(
+            "originalName",
+            NpgsqlTypes.NpgsqlDbType.Text,
+            (object?)originalFileName ?? DBNull.Value);
 
             documentId = (long)(await upsertDocument.ExecuteScalarAsync(
                 cancellationToken)
@@ -181,7 +190,7 @@ public sealed class PostgresRagStore
 
         await using var search = new NpgsqlCommand(
             """
-            SELECT d.source_name, c.page_number, c.chunk_number, c.content,
+            SELECT COALESCE(d.original_name, d.source_name), c.page_number, c.chunk_number, c.content,
                    c.embedding::text,
                    (1 - (c.embedding <=> CAST(@embedding AS vector)))
                        ::double precision AS similarity

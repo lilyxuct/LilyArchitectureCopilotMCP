@@ -60,7 +60,14 @@ public sealed class OllamaPatternReranker
                         rankedIds = new
                         {
                             type = "array",
-                            items = new { type = "integer" }
+                            items = new
+                            {
+                                type = "integer",
+                                @enum = candidates.Select(candidate => candidate.Id).ToArray()
+                            },
+                            minItems = candidates.Count,
+                            maxItems = candidates.Count,
+                            uniqueItems = true
                         }
                     },
                     required = new[] { "rankedIds" }

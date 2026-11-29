@@ -17,6 +17,7 @@ using Azure;
 using Azure.Messaging.ServiceBus;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
+using System.Security.Cryptography;
 
 // Start the existing MCP server and make its tools available to the agent.
 await using var mcpClient = await McpClient.CreateAsync(
@@ -193,6 +194,7 @@ var app = builder.Build();
 
 app.MapPost("/api/documents", async (
     IFormFile file,
+    HttpRequest request,
     BlobContainerClient container,
     DocumentJobStore jobs,
     CancellationToken cancellationToken) =>
@@ -212,15 +214,65 @@ app.MapPost("/api/documents", async (
         return Results.BadRequest("Only PDF files are supported.");
     }
 
-    var jobId = Guid.NewGuid();
+    if (!Guid.TryParse(
+        request.Headers["Idempotency-Key"].ToString(),
+        out var requestKey))
+    {
+        return Results.BadRequest(
+            "Provide a UUID in the Idempotency-Key header.");
+    }
+
+    // Hash the file contents, not its name.
+    string contentHash;
+    await using (var stream = file.OpenReadStream())
+    {
+        var hash = await SHA256.HashDataAsync(stream, cancellationToken);
+        contentHash = Convert.ToHexString(hash);
+    }
+
+    DocumentJobStore.UploadReservation reservation;
+
+    try
+    {
+        reservation = await jobs.ReserveUploadAsync(
+            requestKey,
+            contentHash,
+            fileName,
+            cancellationToken);
+    }
+    catch (InvalidOperationException ex) when (
+        ex.Message == "This request key was already used for different content.")
+    {
+        return Results.Conflict(ex.Message);
+    }
+
+    if (!reservation.IsNew)
+    {
+        // Return the existing job rather than upload or index another copy.
+        var existing = await jobs.GetJobAsync(
+            reservation.JobId, cancellationToken);
+
+        if (existing is null)
+        {
+            throw new InvalidOperationException(
+                $"Reserved job {reservation.JobId} was not found.");
+        }
+
+        return Results.Ok(new
+        {
+            jobId = existing.JobId,
+            fileName = existing.OriginalFilename,
+            state = existing.Status,
+            chunks = existing.ChunkCount,
+            duplicate = true
+        });
+    }
+
+    var jobId = reservation.JobId;
     var blobName = $"{jobId:N}.pdf";
-
-    // Record the job before uploading so the upload has a stable identity.
-    await jobs.CreateUploadingAsync(
-        jobId, fileName, blobName, cancellationToken);
-
     var blob = container.GetBlobClient(blobName);
 
+    // The stream is opened again because hashing consumed the first stream.
     await using (var stream = file.OpenReadStream())
     {
         await blob.UploadAsync(
@@ -235,12 +287,18 @@ app.MapPost("/api/documents", async (
             cancellationToken);
     }
 
-    // This transaction records both the queued state and outbox row.
+    // Queue state and outbox insertion commit together in PostgreSQL.
     await jobs.MarkQueuedAsync(jobId, cancellationToken);
 
     return Results.Accepted(
         $"/api/documents/{jobId:N}",
-        new { jobId, fileName, state = "queued" });
+        new
+        {
+            jobId,
+            fileName,
+            state = "queued",
+            duplicate = false
+        });
 })
 .DisableAntiforgery();
 

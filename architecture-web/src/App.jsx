@@ -23,9 +23,12 @@ const [jobs, setJobs] = useState([]);
 const [histories, setHistories] = useState({});
 
 useEffect(() => {
-  const active = jobs.filter(
-    (job) => job.state === "queued" || job.state === "processing"
-  );
+const active = jobs.filter(
+  (job) =>
+    job.state === "uploading" ||
+    job.state === "queued" ||
+    job.state === "processing"
+);
 
   if (active.length === 0) return;
 
@@ -63,35 +66,57 @@ async function uploadDocument(event) {
   setUploading(true);
 
   try {
-    for (const file of files) {
+    for (const selection of files) {
+      const { file, requestKey } = selection;
       const form = new FormData();
       form.append("file", file);
 
       try {
         const response = await fetch("/api/documents", {
           method: "POST",
+          headers: {
+            // Reused if the user clicks Upload again without reselecting files.
+            "Idempotency-Key": requestKey,
+          },
           body: form,
         });
 
         const job = await readResponse(response);
-        setJobs((current) => [...current, job]);
+
+        setJobs((current) => {
+          // Replace a previous failure for this request, and avoid showing
+          // the same server job twice for identical content.
+          const remaining = current.filter(
+            (item) =>
+              item.requestKey !== requestKey &&
+              item.jobId !== job.jobId
+          );
+
+          return [...remaining, { ...job, requestKey }];
+        });
       } catch (uploadError) {
-        setJobs((current) => [
-          ...current,
-          {
-            jobId: crypto.randomUUID(),
-            fileName: file.name,
-            state: "upload failed",
-            error: uploadError.message,
-          },
-        ]);
+        setJobs((current) => {
+          const remaining = current.filter(
+            (item) => item.requestKey !== requestKey
+          );
+
+          return [
+            ...remaining,
+            {
+              jobId: requestKey,
+              requestKey,
+              fileName: file.name,
+              state: "upload failed",
+              error: uploadError.message,
+            },
+          ];
+        });
       }
     }
   } finally {
     setUploading(false);
   }
 }
-
   async function askQuestion(event) {
     event.preventDefault();
 
@@ -165,7 +190,14 @@ async function loadHistory(jobId) {
       type="file"
       accept=".pdf,application/pdf"
       multiple
-      onChange={(event) => setFiles(Array.from(event.target.files ?? []))}
+     onChange={(event) =>
+     setFiles(
+    Array.from(event.target.files ?? [], (file) => ({
+      file,
+      requestKey: crypto.randomUUID(),
+    }))
+  )
+}
     />
     <button disabled={uploading}>
       {uploading ? "Uploading..." : "Upload and queue"}

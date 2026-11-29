@@ -17,6 +17,8 @@ public sealed class DocumentJobStore
     string? Details,
     DateTime OccurredAt);
 
+    public sealed record UploadReservation(Guid JobId, bool IsNew);
+
     public DocumentJobStore(string connectionString)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
@@ -366,5 +368,138 @@ public sealed class DocumentJobStore
 
         command.Parameters.AddWithValue("jobId", jobId);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // Reserves a request key and content hash before uploading the PDF.
+    // A short PostgreSQL advisory lock serializes reservation decisions.
+    public async Task<UploadReservation> ReserveUploadAsync(
+        Guid requestKey,
+        string contentHash,
+        string originalFilename,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        await using var transaction =
+            await connection.BeginTransactionAsync(cancellationToken);
+
+        // All callers of this method take the same transaction-scoped lock.
+        // Unique constraints remain the final protection against duplicates.
+        await using (var lockCommand = new NpgsqlCommand(
+            "SELECT pg_advisory_xact_lock(418311, 1);",
+            connection,
+            transaction))
+        {
+            await lockCommand.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        Guid? jobId = null;
+        string? existingHash = null;
+
+        // First check whether this exact request key was used before.
+        await using (var command = new NpgsqlCommand(
+            """
+        SELECT j.job_id, j.content_hash
+        FROM document_upload_requests r
+        JOIN document_index_jobs j ON j.job_id = r.job_id
+        WHERE r.request_key = @requestKey;
+        """,
+            connection,
+            transaction))
+        {
+            command.Parameters.AddWithValue("requestKey", requestKey);
+
+            await using var reader =
+                await command.ExecuteReaderAsync(cancellationToken);
+
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                jobId = reader.GetGuid(0);
+                existingHash = reader.GetString(1);
+            }
+        }
+
+        if (jobId is not null)
+        {
+            if (!string.Equals(
+                existingHash, contentHash, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "This request key was already used for different content.");
+            }
+
+            await transaction.CommitAsync(cancellationToken);
+            return new UploadReservation(jobId.Value, IsNew: false);
+        }
+
+        // A different request may already have reserved identical PDF bytes.
+        await using (var command = new NpgsqlCommand(
+            """
+        SELECT job_id
+        FROM document_index_jobs
+        WHERE content_hash = @contentHash;
+        """,
+            connection,
+            transaction))
+        {
+            command.Parameters.AddWithValue("contentHash", contentHash);
+
+            var result = await command.ExecuteScalarAsync(cancellationToken);
+
+            if (result is Guid existingJobId)
+                jobId = existingJobId;
+        }
+
+        var isNew = jobId is null;
+
+        if (isNew)
+        {
+            jobId = Guid.NewGuid();
+            var blobName = $"{jobId.Value:N}.pdf";
+
+            // Create the job once; the endpoint uploads only for a new job.
+            await using var command = new NpgsqlCommand(
+                """
+            INSERT INTO document_index_jobs
+                (job_id, original_filename, blob_name, status, content_hash)
+            VALUES
+                (@jobId, @filename, @blobName, 'uploading', @contentHash);
+            """,
+                connection,
+                transaction);
+
+            command.Parameters.AddWithValue("jobId", jobId.Value);
+            command.Parameters.AddWithValue("filename", originalFilename);
+            command.Parameters.AddWithValue("blobName", blobName);
+            command.Parameters.AddWithValue("contentHash", contentHash);
+
+            await command.ExecuteNonQueryAsync(cancellationToken);
+
+            await AddEventAsync(
+                connection,
+                transaction,
+                jobId.Value,
+                "uploading",
+                cancellationToken);
+        }
+
+        // Remember this request key even when it points to an existing job.
+        await using (var command = new NpgsqlCommand(
+            """
+        INSERT INTO document_upload_requests (request_key, job_id)
+        VALUES (@requestKey, @jobId);
+        """,
+            connection,
+            transaction))
+        {
+            command.Parameters.AddWithValue("requestKey", requestKey);
+            command.Parameters.AddWithValue("jobId", jobId!.Value);
+
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return new UploadReservation(jobId!.Value, isNew);
     }
 }

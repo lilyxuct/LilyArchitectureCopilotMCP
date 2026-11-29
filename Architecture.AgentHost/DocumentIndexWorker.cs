@@ -13,19 +13,22 @@ public sealed class DocumentIndexWorker : BackgroundService
     private readonly PdfSemanticIndex _index;
     private readonly DocumentQueueOptions _options;
     private readonly ILogger<DocumentIndexWorker> _logger;
+    private readonly DocumentJobStore _jobs;
 
     public DocumentIndexWorker(
         ServiceBusClient serviceBus,
         BlobContainerClient container,
         PdfSemanticIndex index,
         DocumentQueueOptions options,
-        ILogger<DocumentIndexWorker> logger)
+        ILogger<DocumentIndexWorker> logger,
+        DocumentJobStore jobs)
     {
         _serviceBus = serviceBus;
         _container = container;
         _index = index;
         _options = options;
         _logger = logger;
+        _jobs = jobs;
     }
 
     protected override async Task ExecuteAsync(
@@ -59,76 +62,96 @@ public sealed class DocumentIndexWorker : BackgroundService
         }
     }
 
-    private async Task ProcessMessageAsync(
-        ProcessMessageEventArgs args)
+    private async Task ProcessMessageAsync(ProcessMessageEventArgs args)
     {
-        var jobText = args.Message.Body.ToString();
+        var cancellationToken = args.CancellationToken;
 
-        if (!Guid.TryParseExact(jobText, "N", out var jobId))
+        if (!Guid.TryParseExact(
+            args.Message.Body.ToString(), "N", out var jobId))
         {
             await args.DeadLetterMessageAsync(
                 args.Message,
                 "InvalidJobId",
                 "The message does not contain a valid job ID.",
-                args.CancellationToken);
+                cancellationToken);
 
             return;
         }
 
-        var blob = _container.GetBlobClient($"{jobId:N}.pdf");
+        var job = await _jobs.GetJobAsync(jobId, cancellationToken);
+
+        if (job is null)
+        {
+            await args.DeadLetterMessageAsync(
+                args.Message,
+                "UnknownJob",
+                "No PostgreSQL job exists for this message.",
+                cancellationToken);
+
+            return;
+        }
+
+        if (job.Status == "completed")
+        {
+            // Persist evidence that this delivery was skipped before acknowledging it.
+            await _jobs.RecordDuplicateSkippedAsync(jobId, cancellationToken);
+
+            _logger.LogInformation(
+                "Skipped duplicate delivery for completed job {JobId}.",
+                jobId);
+
+            await args.CompleteMessageAsync(args.Message, cancellationToken);
+            return;
+        }
+
+        if (job.Status == "failed")
+        {
+            await args.DeadLetterMessageAsync(
+                args.Message,
+                "JobFailed",
+                "The job is already marked failed.",
+                cancellationToken);
+
+            return;
+        }
+
+        // Only one worker can obtain a live claim for this job.
+        var claimToken = await _jobs.TryClaimAsync(
+            jobId, TimeSpan.FromHours(1), cancellationToken);
+
+        if (claimToken is null)
+        {
+            // Do not acknowledge a job just because another worker owns it.
+            throw new InvalidOperationException(
+                $"Job {jobId} could not be claimed.");
+        }
+
         var directory = Path.Combine(
-            Path.GetTempPath(), "ArchitectureCopilot", Guid.NewGuid().ToString("N"));
+            Path.GetTempPath(),
+            "ArchitectureCopilot",
+            Guid.NewGuid().ToString("N"));
+
+        // Keep the job ID as the indexed document identity.
         var filePath = Path.Combine(directory, $"{jobId:N}.pdf");
 
         try
         {
-            var properties = await blob.GetPropertiesAsync(
-                cancellationToken: args.CancellationToken);
-
-            if (properties.Value.Metadata.TryGetValue("state", out var state)
-                && state == "completed")
-            {
-                await args.CompleteMessageAsync(
-                    args.Message, args.CancellationToken);
-                return;
-            }
-
-            await blob.SetMetadataAsync(
-                new Dictionary<string, string> { ["state"] = "processing" },
-                cancellationToken: args.CancellationToken);
-
             Directory.CreateDirectory(directory);
 
-            await blob.DownloadToAsync(filePath, args.CancellationToken);
+            var blob = _container.GetBlobClient(job.BlobName);
+            await blob.DownloadToAsync(filePath, cancellationToken);
 
-            if (!args.Message.ApplicationProperties.TryGetValue(
-                "originalFileName", out var value) ||
-            value is not string originalFileName ||
-            string.IsNullOrWhiteSpace(originalFileName))
-            {
-                throw new InvalidDataException(
-                    "The document job is missing its original filename.");
-            }
-
-            var count = await _index.IndexAsync(
+            // IndexAsync saves chunks and marks the job completed in one
+            // PostgreSQL transaction, provided this claim is still valid.
+            await _index.IndexAsync(
                 filePath,
-                args.CancellationToken,
-                originalFileName: originalFileName);
-
-            await blob.SetMetadataAsync(
-                new Dictionary<string, string>
-                {
-                    ["state"] = "completed",
-                    ["chunks"] = count.ToString(
-                        System.Globalization.CultureInfo.InvariantCulture)
-                },
-                cancellationToken: args.CancellationToken);
-
-            await args.CompleteMessageAsync(
-                args.Message, args.CancellationToken);
+                cancellationToken,
+                originalFileName: job.OriginalFilename,
+                jobId: jobId,
+                claimToken: claimToken.Value);
         }
         catch (OperationCanceledException)
-            when (args.CancellationToken.IsCancellationRequested)
+            when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
@@ -136,16 +159,23 @@ public sealed class DocumentIndexWorker : BackgroundService
         {
             _logger.LogError(ex, "Document job {JobId} failed.", jobId);
 
-            // If recording the failure fails, allow the message to be retried.
-            await blob.SetMetadataAsync(
-                new Dictionary<string, string> { ["state"] = "failed" },
-                cancellationToken: args.CancellationToken);
+            // Do not mark the job failed if the claim is no longer ours.
+            var markedFailed = await _jobs.FailClaimAsync(
+                jobId,
+                claimToken.Value,
+                "Indexing failed; see server logs.",
+                cancellationToken);
+
+            if (!markedFailed)
+                throw;
 
             await args.DeadLetterMessageAsync(
                 args.Message,
                 "IndexingFailed",
-                "See the worker logs for details.",
-                args.CancellationToken);
+                "See server logs for details.",
+                cancellationToken);
+
+            return;
         }
         finally
         {
@@ -155,8 +185,10 @@ public sealed class DocumentIndexWorker : BackgroundService
             if (Directory.Exists(directory))
                 Directory.Delete(directory);
         }
-    }
 
+        // Acknowledge only after PostgreSQL has committed the indexed job.
+        await args.CompleteMessageAsync(args.Message, cancellationToken);
+    }
     private Task ProcessErrorAsync(ProcessErrorEventArgs args)
     {
         _logger.LogError(

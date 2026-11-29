@@ -23,8 +23,15 @@ public sealed class PostgresRagStore
      string model,
      IReadOnlyList<DocumentChunk> chunks,
      CancellationToken cancellationToken = default,
-     string? originalFileName = null)
+     string? originalFileName = null,
+      Guid? jobId = null,
+    Guid? claimToken = null)
     {
+        if (jobId.HasValue != claimToken.HasValue)
+        {
+            throw new ArgumentException(
+                "A job ID and claim token must be supplied together.");
+        }
         if (chunks.Count == 0)
         {
             throw new ArgumentException("No chunks to save.", nameof(chunks));
@@ -149,8 +156,63 @@ public sealed class PostgresRagStore
             await insertChunk.ExecuteNonQueryAsync(cancellationToken);
         }
 
+        // After every chunk is inserted, validate the claim and mark the job
+        // completed within the same transaction.
+        if (jobId is Guid currentJobId &&
+        claimToken is Guid currentClaimToken)
+        {
+            // Complete only if this worker still owns an unexpired claim.
+            // If it doesn't, throw so the transaction rolls back its chunk writes.
+            await using var completeJob = new NpgsqlCommand(
+                         """
+                    UPDATE document_index_jobs
+                    SET status = 'completed',
+                        chunk_count = @chunkCount,
+                        completed_at = now(),
+                        updated_at = now(),
+                        claim_token = NULL,
+                        claim_expires_at = NULL,
+                        last_error = NULL
+                    WHERE job_id = @jobId
+                      AND status = 'processing'
+                      AND claim_token = @claimToken
+                      AND claim_expires_at > now()
+                    RETURNING job_id;
+                    """,
+             connection,
+             transaction);
+
+            completeJob.Parameters.AddWithValue("jobId", currentJobId);
+            completeJob.Parameters.AddWithValue("claimToken", currentClaimToken);
+            completeJob.Parameters.AddWithValue("chunkCount", chunks.Count);
+
+            var completedJob = await completeJob.ExecuteScalarAsync(cancellationToken);
+
+            if (completedJob is null)
+            {
+                throw new InvalidOperationException(
+                    $"Job {currentJobId} no longer has a valid claim.");
+            }
+
+            // Keep the lifecycle history in the same transaction as completion.
+            await using var completedEvent = new NpgsqlCommand(
+                """
+                INSERT INTO document_index_job_events (job_id, event_type)
+                VALUES (@jobId, 'completed');
+                """,
+                        connection,
+                        transaction);
+
+            completedEvent.Parameters.AddWithValue("jobId", currentJobId);
+            await completedEvent.ExecuteNonQueryAsync(cancellationToken);
+        }
+
         await transaction.CommitAsync(cancellationToken);
     }
+
+
+
+
 
     public async Task<IReadOnlyList<SearchHit>> SearchAsync(
         string model,

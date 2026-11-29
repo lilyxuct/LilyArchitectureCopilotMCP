@@ -20,6 +20,7 @@ export default function App() {
   const [asking, setAsking] = useState(false);
   const [files, setFiles] = useState([]);
 const [jobs, setJobs] = useState([]);
+const [histories, setHistories] = useState({});
 
 useEffect(() => {
   const active = jobs.filter(
@@ -118,6 +119,41 @@ async function uploadDocument(event) {
     }
   }
 
+  // Fetch on demand so completed jobs can show newly recorded duplicate events.
+async function loadHistory(jobId) {
+  setHistories((current) => ({
+    ...current,
+    [jobId]: {
+      ...current[jobId],
+      loading: true,
+      error: null,
+    },
+  }));
+
+  try {
+    const response = await fetch(`/api/documents/${jobId}/history`);
+    const data = await readResponse(response);
+
+    setHistories((current) => ({
+      ...current,
+      [jobId]: {
+        events: data.events,
+        loading: false,
+        error: null,
+      },
+    }));
+  } catch (historyError) {
+    setHistories((current) => ({
+      ...current,
+      [jobId]: {
+        ...current[jobId],
+        loading: false,
+        error: `History failed: ${historyError.message}`,
+      },
+    }));
+  }
+}
+
   return (
     <main>
       <h1>Architecture Assistant</h1>
@@ -135,16 +171,60 @@ async function uploadDocument(event) {
       {uploading ? "Uploading..." : "Upload and queue"}
     </button>
   </form>
+<ul>
+  {jobs.map((job) => {
+    const history = histories[job.jobId];
 
-  <ul>
-    {jobs.map((job) => (
+    return (
       <li key={job.jobId}>
         {job.fileName}: {job.state}
-        {job.chunks && ` — ${job.chunks} chunks`}
+        {job.chunks != null && ` — ${job.chunks} chunks`}
         {job.error && ` — ${job.error}`}
+
+        {job.state !== "upload failed" && (
+          <div>
+            <button
+              type="button"
+              disabled={history?.loading}
+              onClick={() => loadHistory(job.jobId)}
+            >
+              {history?.loading
+                ? "Loading..."
+                : history?.events
+                  ? "Refresh history"
+                  : "View history"}
+            </button>
+
+            {history?.error && <p role="alert">{history.error}</p>}
+
+            {history?.events && (
+              <table>
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Event</th>
+                    <th>Details</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.events.map((event) => (
+                    <tr key={event.eventId}>
+                      <td>
+                        {new Date(event.occurredAt).toLocaleString()}
+                      </td>
+                      <td>{event.eventType}</td>
+                      <td>{event.details ?? ""}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
       </li>
-    ))}
-  </ul>
+    );
+  })}
+</ul>
 </section>
 
       <section>

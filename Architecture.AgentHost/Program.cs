@@ -122,7 +122,16 @@ builder.Services.AddSingleton(services =>
 builder.Services.AddSingleton(
     new DocumentQueueOptions(queueName));
 
+builder.Services.AddSingleton(new DocumentJobStore(connectionString));
+
 builder.Services.AddHostedService<DocumentIndexWorker>();
+
+// Publish queued outbox jobs to Service Bus.
+builder.Services.AddHostedService(services =>
+    new DocumentOutboxDispatcher(
+        connectionString,
+        services.GetRequiredService<ServiceBusSender>(),
+        services.GetRequiredService<ILogger<DocumentOutboxDispatcher>>()));
 
 // Connect the harness to the same local chat model used by the existing host.
 //IChatClient chatClient = new OllamaApiClient(
@@ -185,7 +194,7 @@ var app = builder.Build();
 app.MapPost("/api/documents", async (
     IFormFile file,
     BlobContainerClient container,
-    ServiceBusSender sender,
+    DocumentJobStore jobs,
     CancellationToken cancellationToken) =>
 {
     const long maxFileSize = 20 * 1024 * 1024;
@@ -204,7 +213,13 @@ app.MapPost("/api/documents", async (
     }
 
     var jobId = Guid.NewGuid();
-    var blob = container.GetBlobClient($"{jobId:N}.pdf");
+    var blobName = $"{jobId:N}.pdf";
+
+    // Record the job before uploading so the upload has a stable identity.
+    await jobs.CreateUploadingAsync(
+        jobId, fileName, blobName, cancellationToken);
+
+    var blob = container.GetBlobClient(blobName);
 
     await using (var stream = file.OpenReadStream())
     {
@@ -215,21 +230,13 @@ app.MapPost("/api/documents", async (
                 HttpHeaders = new BlobHttpHeaders
                 {
                     ContentType = "application/pdf"
-                },
-                Metadata = new Dictionary<string, string>
-                {
-                    ["state"] = "queued"
                 }
             },
             cancellationToken);
     }
 
-    var message = new ServiceBusMessage(jobId.ToString("N"))
-    {
-        MessageId = jobId.ToString("N")
-    };
-    message.ApplicationProperties["originalFileName"] = fileName;
-    await sender.SendMessageAsync(message, cancellationToken);
+    // This transaction records both the queued state and outbox row.
+    await jobs.MarkQueuedAsync(jobId, cancellationToken);
 
     return Results.Accepted(
         $"/api/documents/{jobId:N}",
@@ -239,25 +246,21 @@ app.MapPost("/api/documents", async (
 
 app.MapGet("/api/documents/{jobId:guid}", async (
     Guid jobId,
-    BlobContainerClient container,
+    DocumentJobStore jobs,
     CancellationToken cancellationToken) =>
 {
-    var blob = container.GetBlobClient($"{jobId:N}.pdf");
+    // PostgreSQL now holds the job status and chunk count.
+    var job = await jobs.GetJobAsync(jobId, cancellationToken);
 
-    try
-    {
-        var properties = await blob.GetPropertiesAsync(
-            cancellationToken: cancellationToken);
-
-        properties.Value.Metadata.TryGetValue("state", out var state);
-        properties.Value.Metadata.TryGetValue("chunks", out var chunks);
-
-        return Results.Ok(new { jobId, state, chunks });
-    }
-    catch (RequestFailedException ex) when (ex.Status == 404)
-    {
+    if (job is null)
         return Results.NotFound();
-    }
+
+    return Results.Ok(new
+    {
+        jobId = job.JobId,
+        state = job.Status,
+        chunks = job.ChunkCount
+    });
 });
 app.MapPost("/api/chat", async (
     ChatRequest request,
@@ -343,6 +346,27 @@ app.MapPost("/api/chat", async (
             page = hit.Chunk.Page,
             similarity = hit.Score
         })
+    });
+});
+
+app.MapGet("/api/documents/{jobId:guid}/history", async (
+    Guid jobId,
+    DocumentJobStore jobs,
+    CancellationToken cancellationToken) =>
+{
+    var job = await jobs.GetJobAsync(jobId, cancellationToken);
+
+    if (job is null)
+        return Results.NotFound();
+
+    // Return the original filename together with the persisted event history.
+    var events = await jobs.GetHistoryAsync(jobId, cancellationToken);
+
+    return Results.Ok(new
+    {
+        jobId = job.JobId,
+        fileName = job.OriginalFilename,
+        events
     });
 });
 

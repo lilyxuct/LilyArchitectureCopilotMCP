@@ -50,9 +50,11 @@ public sealed class PdfSemanticIndex
     }
 
     public async Task<int> IndexAsync(
-    string pdfPath,
-    CancellationToken cancellationToken = default,
-    string? originalFileName = null)
+     string pdfPath,
+     CancellationToken cancellationToken = default,
+     string? originalFileName = null,
+     Guid? jobId = null,
+     Guid? claimToken = null)
     {
         pdfPath = Path.GetFullPath(pdfPath);
 
@@ -133,11 +135,13 @@ public sealed class PdfSemanticIndex
         //        File.Delete(temporaryPath);
         //    }
         //}
-         await _store.SaveDocumentAsync(
-          _embeddings.Model,
-          chunks,
-          cancellationToken,
-          originalFileName: originalFileName);
+                await _store.SaveDocumentAsync(
+             _embeddings.Model,
+             chunks,
+             cancellationToken,
+             originalFileName: originalFileName,
+             jobId: jobId,
+             claimToken: claimToken);
 
         return chunks.Count;
     }

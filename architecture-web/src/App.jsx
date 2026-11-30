@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import "./App.css";
+import SignIn from "./SignIn";
+import { apiFetch } from "./apiFetch";
 
 async function readResponse(response) {
   if (!response.ok) {
@@ -36,7 +38,7 @@ const active = jobs.filter(
     const updates = await Promise.all(
       active.map(async (job) => {
         try {
-          const response = await fetch(`/api/documents/${job.jobId}`);
+          const response = await apiFetch(`/api/documents/${job.jobId}`);
           return { ...job, ...(await readResponse(response)), error: null };
         } catch (pollError) {
           return { ...job, error: `Status check failed: ${pollError.message}` };
@@ -72,7 +74,7 @@ async function uploadDocument(event) {
       form.append("file", file);
 
       try {
-        const response = await fetch("/api/documents", {
+        const response = await apiFetch("/api/documents", {
           method: "POST",
           headers: {
             // Reused if the user clicks Upload again without reselecting files.
@@ -130,7 +132,7 @@ async function uploadDocument(event) {
     setAsking(true);
 
     try {
-      const response = await fetch("/api/chat", {
+      const response = await apiFetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ question }),
@@ -156,7 +158,7 @@ async function loadHistory(jobId) {
   }));
 
   try {
-    const response = await fetch(`/api/documents/${jobId}/history`);
+    const response = await apiFetch(`/api/documents/${jobId}/history`);
     const data = await readResponse(response);
 
     setHistories((current) => ({
@@ -182,6 +184,7 @@ async function loadHistory(jobId) {
   return (
     <main>
       <h1>Architecture Assistant</h1>
+      <SignIn />
 <section>
   <h2>Upload PDFs</h2>
 
@@ -263,12 +266,26 @@ async function loadHistory(jobId) {
         <h2>Ask a question</h2>
 
         <form onSubmit={askQuestion}>
-          <textarea
-            value={question}
-            onChange={(event) => setQuestion(event.target.value)}
-            placeholder="Ask an architecture question..."
-            rows={4}
-          />
+         <textarea
+  value={question}
+  onChange={(event) => setQuestion(event.target.value)}
+  onKeyDown={(event) => {
+    if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !event.nativeEvent.isComposing
+    ) {
+      event.preventDefault();
+
+      // Submit through the form so the existing validation is reused.
+      if (!asking) {
+        event.currentTarget.form.requestSubmit();
+      }
+    }
+  }}
+  placeholder="Ask an architecture question..."
+  rows={4}
+/>
           <button disabled={asking}>
             {asking ? "Thinking..." : "Ask"}
           </button>
@@ -282,7 +299,7 @@ async function loadHistory(jobId) {
           <h2>Answer</h2>
           <p className="preserve-lines">{result.answer}</p>
 
-          <h3>Retrieved PDF sources</h3>
+       <h3>Retrieved PDF sources ({result.pdfBackend})</h3>
           {result.pdfSources.length === 0 ? (
             <p>No sufficiently relevant PDF passages found.</p>
           ) : (

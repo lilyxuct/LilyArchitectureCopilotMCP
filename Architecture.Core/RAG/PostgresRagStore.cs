@@ -9,7 +9,7 @@ using Npgsql;
 
 namespace Architecture.Core.Rag;
 
-public sealed class PostgresRagStore
+public sealed class PostgresRagStore: IRagStore
 {
     private readonly string _connectionString;
 
@@ -99,13 +99,14 @@ public sealed class PostgresRagStore
 
         await using (var upsertDocument = new NpgsqlCommand(
             """
-            INSERT INTO rag_documents (source_name, original_name)
-            VALUES (@source, @originalName)
+            INSERT INTO rag_documents (source_name, original_name, job_id)
+            VALUES (@source, @originalName, @jobId)
             ON CONFLICT (source_name)
             DO UPDATE SET
                 indexed_at = now(),
                 original_name = COALESCE(
-                    EXCLUDED.original_name, rag_documents.original_name)
+                    EXCLUDED.original_name, rag_documents.original_name),
+                job_id = EXCLUDED.job_id
             RETURNING id;
             """,
             connection,
@@ -117,6 +118,13 @@ public sealed class PostgresRagStore
             "originalName",
             NpgsqlTypes.NpgsqlDbType.Text,
             (object?)originalFileName ?? DBNull.Value);
+
+            // Worker-indexed documents are linked to their job.
+            // The older standalone host can still index without a job.
+            upsertDocument.Parameters.AddWithValue(
+                "jobId",
+                NpgsqlTypes.NpgsqlDbType.Uuid,
+                (object?)jobId ?? DBNull.Value);
 
             documentId = (long)(await upsertDocument.ExecuteScalarAsync(
                 cancellationToken)
@@ -211,14 +219,40 @@ public sealed class PostgresRagStore
     }
 
 
-
-
-
-    public async Task<IReadOnlyList<SearchHit>> SearchAsync(
+    // Retained for the trusted standalone host.
+    public Task<IReadOnlyList<SearchHit>> SearchAsync(
         string model,
         float[] queryVector,
         int topK,
         CancellationToken cancellationToken = default)
+    {
+        return SearchInternalAsync(
+            model, queryVector, topK, owner: null, cancellationToken);
+    }
+
+    // Used by the authenticated web API.
+    public Task<IReadOnlyList<SearchHit>> SearchForOwnerAsync(
+        string model,
+        float[] queryVector,
+        int topK,
+        SearchOwner owner,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+
+        return SearchInternalAsync(
+            model, queryVector, topK, owner, cancellationToken);
+    }
+
+
+
+    private async Task<IReadOnlyList<SearchHit>> SearchInternalAsync(
+         string model,
+         float[] queryVector,
+         int topK,
+         SearchOwner? owner,
+         CancellationToken cancellationToken)
+
     {
         await using var connection =
             new NpgsqlConnection(_connectionString);
@@ -250,18 +284,38 @@ public sealed class PostgresRagStore
             }
         }
 
+        // The web path filters owned, completed jobs before LIMIT.
+        // Standalone-host searches retain their existing behavior.
+        var ownerFilter = owner is null
+            ? ""
+            : """
+      JOIN document_index_jobs j ON j.job_id = d.job_id
+      WHERE j.owner_tenant_id = @tenantId
+        AND j.owner_object_id = @objectId
+        AND j.search_backend = 'Postgres'
+        AND j.status = 'completed'
+      """;
+
         await using var search = new NpgsqlCommand(
-            """
-            SELECT COALESCE(d.original_name, d.source_name), c.page_number, c.chunk_number, c.content,
-                   c.embedding::text,
-                   (1 - (c.embedding <=> CAST(@embedding AS vector)))
-                       ::double precision AS similarity
-            FROM rag_chunks c
-            JOIN rag_documents d ON d.id = c.document_id
-            ORDER BY c.embedding <=> CAST(@embedding AS vector)
-            LIMIT @topK;
-            """,
+            $"""
+    SELECT COALESCE(d.original_name, d.source_name),
+           c.page_number, c.chunk_number, c.content,
+           c.embedding::text,
+           (1 - (c.embedding <=> CAST(@embedding AS vector)))
+               ::double precision AS similarity
+    FROM rag_chunks c
+    JOIN rag_documents d ON d.id = c.document_id
+    {ownerFilter}
+    ORDER BY c.embedding <=> CAST(@embedding AS vector)
+    LIMIT @topK;
+    """,
             connection);
+
+        if (owner is not null)
+        {
+            search.Parameters.AddWithValue("tenantId", owner.TenantId);
+            search.Parameters.AddWithValue("objectId", owner.ObjectId);
+        }
 
         search.Parameters.AddWithValue(
             "embedding", FormatVector(queryVector));

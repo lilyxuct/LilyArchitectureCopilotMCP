@@ -27,14 +27,14 @@ public sealed class PdfSemanticIndex
     private readonly OllamaEmbeddingClient _embeddings;
     private readonly string _indexPath;
 
-    private readonly PostgresRagStore _store;
+    private readonly IRagStore _store;
 
     private readonly double _minimumSimilarity;
 
 
     public PdfSemanticIndex(
     OllamaEmbeddingClient embeddings,
-    PostgresRagStore store,
+    IRagStore store,
     double minimumSimilarity)
     {
         if (!double.IsFinite(minimumSimilarity) ||
@@ -172,6 +172,36 @@ public sealed class PdfSemanticIndex
             return hits
                 .Where(hit => hit.Score >= _minimumSimilarity)
                 .ToList();
+    }
+
+    public async Task<IReadOnlyList<SearchHit>> SearchForOwnerAsync(
+    string query,
+    SearchOwner owner,
+    int topK = 2,
+    CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(query);
+        ArgumentNullException.ThrowIfNull(owner);
+
+        if (topK <= 0)
+            throw new ArgumentOutOfRangeException(nameof(topK));
+
+        // The question uses the same embedding model as the indexed chunks.
+        var queryVector = await _embeddings.EmbedAsync(
+            query,
+            isQuery: true,
+            cancellationToken);
+
+        var hits = await _store.SearchForOwnerAsync(
+            _embeddings.Model,
+            queryVector,
+            topK,
+            owner,
+            cancellationToken);
+
+        return hits
+            .Where(hit => hit.Score >= _minimumSimilarity)
+            .ToList();
     }
 
 }

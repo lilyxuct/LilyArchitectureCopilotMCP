@@ -1,4 +1,6 @@
-﻿using Npgsql;
+﻿using Architecture.Core.Rag;
+using Npgsql;
+using Architecture.Core.Rag;
 
 public sealed class DocumentJobStore
 {
@@ -9,7 +11,8 @@ public sealed class DocumentJobStore
     string OriginalFilename,
     string BlobName,
     string Status,
-    int? ChunkCount);
+    int? ChunkCount,
+    string SearchBackend);
 
     public sealed record DocumentJobEvent(
     long EventId,
@@ -277,6 +280,102 @@ public sealed class DocumentJobStore
         return updated;
     }
 
+    // Azure Search and PostgreSQL cannot share a transaction.
+    // Complete the job only if this worker still owns a live claim.
+    public async Task CompleteClaimAsync(
+        Guid jobId,
+        Guid claimToken,
+        int chunkCount,
+        CancellationToken cancellationToken)
+    {
+        if (chunkCount <= 0)
+            throw new ArgumentOutOfRangeException(nameof(chunkCount));
+
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        await using var transaction =
+            await connection.BeginTransactionAsync(cancellationToken);
+
+        await using var command = new NpgsqlCommand(
+            """
+        UPDATE document_index_jobs
+        SET status = 'completed',
+            chunk_count = @chunkCount,
+            completed_at = now(),
+            updated_at = now(),
+            completed_attempt_id = @claimToken,
+            claim_token = NULL,
+            claim_expires_at = NULL,
+            last_error = NULL
+        WHERE job_id = @jobId
+        AND search_backend = 'AzureAiSearch'
+          AND status = 'processing'
+          AND claim_token = @claimToken
+          AND claim_expires_at > now()
+        RETURNING job_id;
+        """,
+            connection,
+            transaction);
+
+        command.Parameters.AddWithValue("jobId", jobId);
+        command.Parameters.AddWithValue("claimToken", claimToken);
+        command.Parameters.AddWithValue("chunkCount", chunkCount);
+
+        if (await command.ExecuteScalarAsync(cancellationToken) is null)
+        {
+            throw new InvalidOperationException(
+                $"Job {jobId} no longer has a valid claim.");
+        }
+
+        await AddEventAsync(
+            connection,
+            transaction,
+            jobId,
+            "completed",
+            cancellationToken);
+
+        await transaction.CommitAsync(cancellationToken);
+    }
+
+    // Used by API endpoints; unowned jobs do not match an owner.
+    public async Task<DocumentJobDetails?> GetJobForOwnerAsync(
+        Guid jobId,
+        EntraUser owner,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        await using var command = new NpgsqlCommand(
+            """
+        SELECT job_id, original_filename, blob_name, status,
+               chunk_count, search_backend
+        FROM document_index_jobs
+        WHERE job_id = @jobId
+          AND owner_tenant_id = @tenantId
+          AND owner_object_id = @objectId;
+        """,
+            connection);
+
+        command.Parameters.AddWithValue("jobId", jobId);
+        command.Parameters.AddWithValue("tenantId", owner.TenantId);
+        command.Parameters.AddWithValue("objectId", owner.ObjectId);
+
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+
+        if (!await reader.ReadAsync(cancellationToken))
+            return null;
+
+        return new DocumentJobDetails(
+            reader.GetGuid(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            reader.GetString(3),
+            reader.IsDBNull(4) ? null : reader.GetInt32(4),
+            reader.GetString(5));
+    }
+
     // Load the persisted job details; PostgreSQL is the source of truth
     // for the filename, blob location, and current lifecycle state.
     public async Task<DocumentJobDetails?> GetJobAsync(
@@ -288,7 +387,7 @@ public sealed class DocumentJobStore
 
         await using var command = new NpgsqlCommand(
             """
-        SELECT job_id, original_filename, blob_name, status, chunk_count
+        SELECT job_id, original_filename, blob_name, status, chunk_count,search_backend
         FROM document_index_jobs
         WHERE job_id = @jobId;
         """,
@@ -307,12 +406,15 @@ public sealed class DocumentJobStore
          reader.GetString(1),
          reader.GetString(2),
          reader.GetString(3),
-         reader.IsDBNull(4) ? null : reader.GetInt32(4));
+         reader.IsDBNull(4) ? null : reader.GetInt32(4),
+         reader.GetString(5));
+
     }
 
     // Read lifecycle events in the order they were recorded.
     public async Task<IReadOnlyList<DocumentJobEvent>> GetHistoryAsync(
         Guid jobId,
+        EntraUser owner,
         CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -320,14 +422,19 @@ public sealed class DocumentJobStore
 
         await using var command = new NpgsqlCommand(
             """
-        SELECT event_id, event_type, details, occurred_at
-        FROM document_index_job_events
-        WHERE job_id = @jobId
-        ORDER BY event_id;
+        SELECT e.event_id, e.event_type, e.details, e.occurred_at
+        FROM document_index_job_events e
+        JOIN document_index_jobs j ON j.job_id = e.job_id
+        WHERE e.job_id = @jobId
+          AND j.owner_tenant_id = @tenantId
+          AND j.owner_object_id = @objectId
+        ORDER BY e.event_id;
         """,
             connection);
 
         command.Parameters.AddWithValue("jobId", jobId);
+        command.Parameters.AddWithValue("tenantId", owner.TenantId);
+        command.Parameters.AddWithValue("objectId", owner.ObjectId);
 
         await using var reader =
             await command.ExecuteReaderAsync(cancellationToken);
@@ -376,8 +483,16 @@ public sealed class DocumentJobStore
         Guid requestKey,
         string contentHash,
         string originalFilename,
+        string searchBackend,
+         EntraUser owner,
         CancellationToken cancellationToken)
     {
+        if (searchBackend is not ("Postgres" or "AzureAiSearch"))
+        {
+            throw new ArgumentException(
+                "Unsupported PDF search backend.",
+                nameof(searchBackend));
+        }
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
 
@@ -396,11 +511,15 @@ public sealed class DocumentJobStore
 
         Guid? jobId = null;
         string? existingHash = null;
+        string? existingBackend = null;
+        Guid? existingTenantId = null;
+        Guid? existingObjectId = null;
 
         // First check whether this exact request key was used before.
         await using (var command = new NpgsqlCommand(
             """
-        SELECT j.job_id, j.content_hash
+        SELECT j.job_id, j.content_hash, j.search_backend,
+               j.owner_tenant_id, j.owner_object_id
         FROM document_upload_requests r
         JOIN document_index_jobs j ON j.job_id = r.job_id
         WHERE r.request_key = @requestKey;
@@ -417,16 +536,36 @@ public sealed class DocumentJobStore
             {
                 jobId = reader.GetGuid(0);
                 existingHash = reader.GetString(1);
+                existingBackend = reader.GetString(2);
+                existingTenantId = reader.IsDBNull(3) ? null : reader.GetGuid(3);
+                existingObjectId = reader.IsDBNull(4) ? null : reader.GetGuid(4);
             }
         }
 
         if (jobId is not null)
         {
+            // A request key must never return a job belonging to another user.
+            // Older unowned requests are also rejected.
+            if (existingTenantId != owner.TenantId ||
+                existingObjectId != owner.ObjectId)
+            {
+                throw new InvalidOperationException(
+                    "This request key cannot be used for this upload.");
+            }
             if (!string.Equals(
                 existingHash, contentHash, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException(
                     "This request key was already used for different content.");
+            }
+
+            // A request key identifies one upload to one backend.
+            // Do not silently redirect an earlier request after a switch.
+            if (!string.Equals(
+                existingBackend, searchBackend, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "This request key was already used for a different search backend.");
             }
 
             await transaction.CommitAsync(cancellationToken);
@@ -438,12 +577,19 @@ public sealed class DocumentJobStore
             """
         SELECT job_id
         FROM document_index_jobs
-        WHERE content_hash = @contentHash;
+        WHERE content_hash = @contentHash
+        AND search_backend = @searchBackend
+        AND owner_tenant_id = @tenantId
+        AND owner_object_id = @objectId;
         """,
             connection,
             transaction))
         {
             command.Parameters.AddWithValue("contentHash", contentHash);
+
+            command.Parameters.AddWithValue("searchBackend", searchBackend);
+            command.Parameters.AddWithValue("tenantId", owner.TenantId);
+            command.Parameters.AddWithValue("objectId", owner.ObjectId);
 
             var result = await command.ExecuteScalarAsync(cancellationToken);
 
@@ -462,9 +608,11 @@ public sealed class DocumentJobStore
             await using var command = new NpgsqlCommand(
                 """
             INSERT INTO document_index_jobs
-                (job_id, original_filename, blob_name, status, content_hash)
+                (job_id, original_filename, blob_name, status, content_hash,
+                 search_backend, owner_tenant_id, owner_object_id)
             VALUES
-                (@jobId, @filename, @blobName, 'uploading', @contentHash);
+                (@jobId, @filename, @blobName, 'uploading', @contentHash,
+                 @searchBackend, @tenantId, @objectId);
             """,
                 connection,
                 transaction);
@@ -473,6 +621,9 @@ public sealed class DocumentJobStore
             command.Parameters.AddWithValue("filename", originalFilename);
             command.Parameters.AddWithValue("blobName", blobName);
             command.Parameters.AddWithValue("contentHash", contentHash);
+            command.Parameters.AddWithValue("searchBackend", searchBackend);
+            command.Parameters.AddWithValue("tenantId", owner.TenantId);
+            command.Parameters.AddWithValue("objectId", owner.ObjectId);
 
             await command.ExecuteNonQueryAsync(cancellationToken);
 
@@ -495,11 +646,54 @@ public sealed class DocumentJobStore
         {
             command.Parameters.AddWithValue("requestKey", requestKey);
             command.Parameters.AddWithValue("jobId", jobId!.Value);
+            command.Parameters.AddWithValue("tenantId", owner.TenantId);
+            command.Parameters.AddWithValue("objectId", owner.ObjectId);
 
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
 
         await transaction.CommitAsync(cancellationToken);
         return new UploadReservation(jobId!.Value, isNew);
+    }
+
+    public async Task<IReadOnlyList<Guid>> GetCompletedAzureAttemptsAsync(
+        SearchOwner owner,
+        CancellationToken cancellationToken)
+    {
+        // This bounded approach is suitable for the learning prototype.
+        const int maximumAttempts = 500;
+
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        await using var command = new NpgsqlCommand(
+            """
+        SELECT completed_attempt_id
+        FROM document_index_jobs
+        WHERE search_backend = 'AzureAiSearch'
+          AND status = 'completed'
+          AND completed_attempt_id IS NOT NULL
+          AND owner_tenant_id = @tenantId
+          AND owner_object_id = @objectId
+        LIMIT 501;
+        """,
+            connection);
+        command.Parameters.AddWithValue("tenantId", owner.TenantId);
+        command.Parameters.AddWithValue("objectId", owner.ObjectId);
+
+        var attempts = new List<Guid>();
+
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+
+        while (await reader.ReadAsync(cancellationToken))
+            attempts.Add(reader.GetGuid(0));
+
+        if (attempts.Count > maximumAttempts)
+        {
+            throw new InvalidOperationException(
+                "Azure search exceeds the prototype limit of 500 completed jobs.");
+        }
+
+        return attempts;
     }
 }

@@ -1,33 +1,81 @@
 main {
-  max-width: 760px;
-  margin: 2rem auto;
-  padding: 0 1rem;
-  font-family: Arial, sans-serif;
+  width: min(100% - 2rem, 800px);
+  margin: 0 auto;
+  padding-bottom: 3rem;
+  text-align: left;
 }
 
-section {
-  margin-bottom: 2rem;
+main > section {
+  margin-bottom: 1.5rem;
+  padding: 1.25rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
 }
 
-form {
-  display: grid;
+main h1 {
+  text-align: center;
+}
+
+main form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
   gap: 0.75rem;
+  margin-top: 1rem;
 }
 
-textarea {
-  width: 100%;
+main textarea {
   box-sizing: border-box;
+  width: 100%;
+  padding: 0.75rem;
+  font: inherit;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  resize: vertical;
 }
 
-button {
-  width: fit-content;
+main button {
   padding: 0.5rem 1rem;
+  font: inherit;
+  cursor: pointer;
 }
 
-.error {
-  color: #b00020;
+main button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+main ul {
+  padding-left: 1.5rem;
+}
+
+main li {
+  margin: 0.75rem 0;
+  overflow-wrap: anywhere;
+}
+
+main table {
+  width: 100%;
+  margin-top: 0.75rem;
+  border-collapse: collapse;
+}
+
+main th,
+main td {
+  padding: 0.5rem;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
 }
 
 .preserve-lines {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.error,
+[role="alert"] {
+  color: #c62828;
 }

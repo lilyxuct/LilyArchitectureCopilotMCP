@@ -18,6 +18,8 @@ using Azure.Messaging.ServiceBus;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using System.Security.Cryptography;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.Identity.Web;
 
 // Start the existing MCP server and make its tools available to the agent.
 await using var mcpClient = await McpClient.CreateAsync(
@@ -50,6 +52,37 @@ var builder = WebApplication.CreateBuilder(
         ContentRootPath = AppContext.BaseDirectory
     });
 
+// Validate access tokens issued for this API by the configured Entra tenant.
+builder.Services
+    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddMicrosoftIdentityWebApi(builder.Configuration.GetSection("AzureAd"));
+
+builder.Services.AddAuthorization(options =>
+{
+    options.AddPolicy("ApiUser", policy =>
+    {
+        policy.RequireAuthenticatedUser();
+
+        // Require the delegated permission exposed by our API.
+        policy.RequireAssertion(context =>
+            context.User.Claims
+                .Where(claim =>
+                    claim.Type == "scp" ||
+                    claim.Type == "http://schemas.microsoft.com/identity/claims/scope")
+                .SelectMany(claim => claim.Value.Split(
+                    ' ', StringSplitOptions.RemoveEmptyEntries))
+                .Contains("access_as_user", StringComparer.Ordinal));
+    });
+});
+
+
+var pdfSearchBackend = builder.Configuration["PdfSearchBackend"];
+
+if (pdfSearchBackend is not ("Postgres" or "AzureAiSearch"))
+{
+    throw new InvalidOperationException(
+        "PdfSearchBackend must be Postgres or AzureAiSearch.");
+}
 // Allow the existing environment variable to override the JSON setting.
 var connectionString =
     Environment.GetEnvironmentVariable("ARCHITECTURE_RAG_CONNECTION")
@@ -83,9 +116,14 @@ if (!double.TryParse(
         "Configure PdfSearch:MinimumSimilarity as a number from -1 to 1.");
 }
 
-var semanticIndex = new PdfSemanticIndex(
-    new OllamaEmbeddingClient(ragHttp),
-    new PostgresRagStore(connectionString), pdfMinimumSimilarity);
+var jobs = new DocumentJobStore(connectionString);
+
+var pdfIndexes = new PdfIndexRegistry(
+    connectionString,
+    ragHttp,
+    pdfMinimumSimilarity,
+    builder.Configuration,
+    jobs);
 
 
 var serviceBusConnection =
@@ -108,7 +146,10 @@ var containerName =
     ?? throw new InvalidOperationException(
         "Configure DocumentQueue:ContainerName.");
 
-builder.Services.AddSingleton(semanticIndex);
+builder.Services.AddSingleton(pdfIndexes);
+builder.Services.AddSingleton(jobs);
+
+//builder.Services.AddSingleton(semanticIndex);
 
 builder.Services.AddSingleton(
     new BlobContainerClient(storageConnection, containerName));
@@ -123,7 +164,7 @@ builder.Services.AddSingleton(services =>
 builder.Services.AddSingleton(
     new DocumentQueueOptions(queueName));
 
-builder.Services.AddSingleton(new DocumentJobStore(connectionString));
+//builder.Services.AddSingleton(new DocumentJobStore(connectionString));
 
 builder.Services.AddHostedService<DocumentIndexWorker>();
 
@@ -192,13 +233,40 @@ AIAgent agent = chatClient.AsHarnessAgent(new HarnessAgentOptions
 // One session keeps conversation and harness state across questions.
 var app = builder.Build();
 
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapGet("/api/me", (HttpContext context) =>
+{
+    var user = EntraUser.FromPrincipal(context.User);
+
+    // An authenticated token without both IDs cannot identify an owner.
+    if (user is null)
+        return Results.Forbid();
+
+    return Results.Ok(new
+    {
+        authenticated = true,
+        tenantId = user.TenantId,
+        objectId = user.ObjectId
+    });
+})
+.RequireAuthorization("ApiUser");
+
 app.MapPost("/api/documents", async (
     IFormFile file,
     HttpRequest request,
+    HttpContext context,
     BlobContainerClient container,
     DocumentJobStore jobs,
     CancellationToken cancellationToken) =>
 {
+    // Only use identity from the validated access token.
+    var owner = EntraUser.FromPrincipal(context.User);
+
+    if (owner is null)
+        return Results.Forbid();
+
     const long maxFileSize = 20 * 1024 * 1024;
 
     if (file.Length == 0 || file.Length > maxFileSize)
@@ -235,13 +303,17 @@ app.MapPost("/api/documents", async (
     try
     {
         reservation = await jobs.ReserveUploadAsync(
-            requestKey,
-            contentHash,
-            fileName,
-            cancellationToken);
+                        requestKey,
+                        contentHash,
+                        fileName,
+                        pdfSearchBackend,
+                        owner,
+                        cancellationToken);
     }
     catch (InvalidOperationException ex) when (
-        ex.Message == "This request key was already used for different content.")
+       ex.Message == "This request key was already used for different content." ||
+        ex.Message == "This request key was already used for a different search backend." ||
+        ex.Message == "This request key cannot be used for this upload.")
     {
         return Results.Conflict(ex.Message);
     }
@@ -249,8 +321,8 @@ app.MapPost("/api/documents", async (
     if (!reservation.IsNew)
     {
         // Return the existing job rather than upload or index another copy.
-        var existing = await jobs.GetJobAsync(
-            reservation.JobId, cancellationToken);
+        var existing = await jobs.GetJobForOwnerAsync(
+           reservation.JobId, owner, cancellationToken);
 
         if (existing is null)
         {
@@ -300,18 +372,26 @@ app.MapPost("/api/documents", async (
             duplicate = false
         });
 })
-.DisableAntiforgery();
+.DisableAntiforgery()
+.RequireAuthorization("ApiUser");
 
 app.MapGet("/api/documents/{jobId:guid}", async (
     Guid jobId,
+    HttpContext context,
     DocumentJobStore jobs,
     CancellationToken cancellationToken) =>
 {
-    // PostgreSQL now holds the job status and chunk count.
-    var job = await jobs.GetJobAsync(jobId, cancellationToken);
+    var owner = EntraUser.FromPrincipal(context.User);
+
+    if (owner is null)
+        return Results.Forbid();
+
+    var job = await jobs.GetJobForOwnerAsync(
+        jobId, owner, cancellationToken);
 
     if (job is null)
         return Results.NotFound();
+
 
     return Results.Ok(new
     {
@@ -319,9 +399,21 @@ app.MapGet("/api/documents/{jobId:guid}", async (
         state = job.Status,
         chunks = job.ChunkCount
     });
-});
+})
+.RequireAuthorization("ApiUser");
+// Temporary safety gate: PDF search is not owner-filtered yet.
+//app.UseWhen(
+//    context => context.Request.Path == "/api/chat",
+//    branch => branch.Run(async context =>
+//    {
+//        context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+//        await context.Response.WriteAsync(
+//            "Chat is temporarily unavailable while document authorization is configured.");
+//    }));
+
 app.MapPost("/api/chat", async (
     ChatRequest request,
+     HttpContext context,
     CancellationToken cancellationToken) =>
 {
     if (string.IsNullOrWhiteSpace(request.Question))
@@ -331,11 +423,16 @@ app.MapPost("/api/chat", async (
             error = "Enter a question."
         });
     }
+    var owner = EntraUser.FromPrincipal(context.User);
 
+    if (owner is null)
+        return Results.Forbid();
     var question = request.Question.Trim();
 
-    var documentHits = await semanticIndex.SearchAsync(
+    // Only this user's PDF chunks are eligible for retrieval.
+    var documentHits = await pdfIndexes.Get(pdfSearchBackend).SearchForOwnerAsync(
         question,
+        new SearchOwner(owner.TenantId, owner.ObjectId),
         topK: 2,
         cancellationToken);
 
@@ -397,6 +494,7 @@ app.MapPost("/api/chat", async (
     return Results.Ok(new
     {
         answer = response.Text,
+        pdfBackend = pdfSearchBackend,
         patternResults = patternText,
         pdfSources = documentHits.Select(hit => new
         {
@@ -405,28 +503,36 @@ app.MapPost("/api/chat", async (
             similarity = hit.Score
         })
     });
-});
+})
+ .RequireAuthorization("ApiUser");
 
 app.MapGet("/api/documents/{jobId:guid}/history", async (
     Guid jobId,
+    HttpContext context,
     DocumentJobStore jobs,
     CancellationToken cancellationToken) =>
 {
-    var job = await jobs.GetJobAsync(jobId, cancellationToken);
+    var owner = EntraUser.FromPrincipal(context.User);
+
+    if (owner is null)
+        return Results.Forbid();
+
+    var job = await jobs.GetJobForOwnerAsync(
+        jobId, owner, cancellationToken);
 
     if (job is null)
         return Results.NotFound();
 
-    // Return the original filename together with the persisted event history.
-    var events = await jobs.GetHistoryAsync(jobId, cancellationToken);
-
+    var events = await jobs.GetHistoryAsync(
+        jobId, owner, cancellationToken);
     return Results.Ok(new
     {
         jobId = job.JobId,
         fileName = job.OriginalFilename,
         events
     });
-});
+})
+.RequireAuthorization("ApiUser");
 
 await app.RunAsync("http://127.0.0.1:5050");
 

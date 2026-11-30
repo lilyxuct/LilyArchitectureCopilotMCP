@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Processing sign-in</title>
+</head>
+<body>
+  <p>Processing sign-in...</p>
+  <script type="module">
+    import { broadcastResponseToMainFrame } from "@azure/msal-browser/redirect-bridge";
+
+    broadcastResponseToMainFrame().catch((error) => {
+      console.error("Authentication response could not be processed:", error);
+    });
+  </script>
+</body>
+</html>

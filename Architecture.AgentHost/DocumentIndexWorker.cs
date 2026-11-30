@@ -10,7 +10,7 @@ public sealed class DocumentIndexWorker : BackgroundService
 {
     private readonly ServiceBusClient _serviceBus;
     private readonly BlobContainerClient _container;
-    private readonly PdfSemanticIndex _index;
+    private readonly PdfIndexRegistry _indexes;
     private readonly DocumentQueueOptions _options;
     private readonly ILogger<DocumentIndexWorker> _logger;
     private readonly DocumentJobStore _jobs;
@@ -18,14 +18,14 @@ public sealed class DocumentIndexWorker : BackgroundService
     public DocumentIndexWorker(
         ServiceBusClient serviceBus,
         BlobContainerClient container,
-        PdfSemanticIndex index,
+        PdfIndexRegistry indexes,
         DocumentQueueOptions options,
         ILogger<DocumentIndexWorker> logger,
         DocumentJobStore jobs)
     {
         _serviceBus = serviceBus;
         _container = container;
-        _index = index;
+        _indexes = indexes;
         _options = options;
         _logger = logger;
         _jobs = jobs;
@@ -141,9 +141,8 @@ public sealed class DocumentIndexWorker : BackgroundService
             var blob = _container.GetBlobClient(job.BlobName);
             await blob.DownloadToAsync(filePath, cancellationToken);
 
-            // IndexAsync saves chunks and marks the job completed in one
-            // PostgreSQL transaction, provided this claim is still valid.
-            await _index.IndexAsync(
+            // A queued job keeps its original backend even if configuration changes.
+            await _indexes.Get(job.SearchBackend).IndexAsync(
                 filePath,
                 cancellationToken,
                 originalFileName: job.OriginalFilename,

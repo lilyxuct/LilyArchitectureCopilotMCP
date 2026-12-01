@@ -5,3 +5,4 @@
 5.	Worker → indexing: The worker downloads the PDF to a temporary file and calls PdfSemanticIndex.IndexAsync. That method extracts text, creates chunks and embeddings, and saves them in PostgreSQL.
 6.	Worker → completion: The worker marks the blob completed, completes the queue message, and deletes the temporary file. On an indexing error, the proposed worker logs it, marks the blob failed, and dead-letters the message.
 7.	UI → status API: The UI polls for each job’s status and displays the result.
+8.
